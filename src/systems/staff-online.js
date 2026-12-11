@@ -14,6 +14,7 @@ function getStaffOnlineConfig(guildId) {
   return {
     channelId: stored.channelId || null,
     messageId: stored.messageId || null,
+    updatedAt: Number(stored.updatedAt) || null,
     roleIds: Array.isArray(stored.roleIds)
       ? stored.roleIds.filter(id => /^\d{15,25}$/.test(String(id)))
       : []
@@ -33,21 +34,28 @@ function onlineMembersForRole(guild, roleId) {
     .sort((a, b) => String(a.displayName).localeCompare(String(b.displayName), 'it'));
 }
 
-function buildStaffOnlineEmbed(guild, roleIds) {
+function formatLastUpdate(updatedAt) {
+  if (!updatedAt) return 'adesso';
+  const minutes = Math.floor((Date.now() - updatedAt) / 60000);
+  if (minutes < 1) return 'adesso';
+  if (minutes === 1) return '1 minuto fa';
+  return `${minutes} minuti fa`;
+}
+
+function buildStaffOnlineEmbed(guild, roleIds, updatedAt) {
   let total = 0;
   const lines = roleIds.map(roleId => {
     const members = onlineMembersForRole(guild, roleId);
     total += members.length;
     const names = members.map(member => member.displayName).join(', ') || 'Nessuno';
-    return `<@&${roleId}> (**${members.length}**): ${names}`;
+    return `• <@&${roleId}> (**${members.length}**): ${names}`;
   });
 
   return new EmbedBuilder()
     .setColor(BRAND_COLOR)
     .setTitle(`Staff Online (${total}):`)
-    .setDescription([...lines, '', 'Questa è la lista di tutti i nostri staffer online al momento.'].join('\n').slice(0, 4096))
-    .setFooter({ text: 'Ultimo aggiornamento' })
-    .setTimestamp();
+    .setDescription([...lines, 'Questa è la lista di tutti i nostri staffer online al momento.'].join('\n\n').slice(0, 4096))
+    .setFooter({ text: `Ultimo aggiornamento: ${formatLastUpdate(updatedAt)}` });
 }
 
 /** Modifica il messaggio esistente; se manca o è stato cancellato ne invia uno nuovo. */
@@ -60,17 +68,18 @@ async function refreshStaffOnline(client, guildId) {
   const channel = await guild.channels.fetch(config.channelId).catch(() => null);
   if (!channel?.isTextBased()) return false;
 
-  const embed = buildStaffOnlineEmbed(guild, config.roleIds);
+  const embed = buildStaffOnlineEmbed(guild, config.roleIds, config.updatedAt);
   if (config.messageId) {
     const message = await channel.messages.fetch(config.messageId).catch(() => null);
     if (message) {
       await message.edit({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => null);
+      updateStaffOnlineConfig(guildId, { updatedAt: Date.now() });
       return true;
     }
   }
 
   const sent = await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => null);
-  if (sent) updateStaffOnlineConfig(guildId, { messageId: sent.id });
+  if (sent) updateStaffOnlineConfig(guildId, { messageId: sent.id, updatedAt: Date.now() });
   return Boolean(sent);
 }
 
