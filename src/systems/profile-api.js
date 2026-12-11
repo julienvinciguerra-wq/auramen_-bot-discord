@@ -1,4 +1,6 @@
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const { Events, ActivityType, PermissionFlagsBits } = require('discord.js');
 const { getTranscript } = require('./transcript-store');
 const { db, getGuildConfig } = require('../database/database');
@@ -229,6 +231,22 @@ function startProfileApi(client) {
       } catch (error) {
         console.error('Login Discord per il transcript fallito:', error.message);
         sendPage(response, 502, transcriptAuth.messagePage('Accesso non riuscito', 'Non sono riuscito a completare il login con Discord. Riprova tra poco.'));
+      }
+      return;
+    }
+
+    // Immagini del progetto (es. banner del benvenuto), servite dal sito del bot.
+    const assetMatch = pathname.match(/^\/assets\/([a-z0-9._-]+\.(?:png|jpe?g|webp|gif))$/i);
+    if (assetMatch) {
+      const types = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+      const ext = path.extname(assetMatch[1]).slice(1).toLowerCase();
+      try {
+        const image = fs.readFileSync(path.join(__dirname, '..', '..', 'assets', assetMatch[1]));
+        response.writeHead(200, { 'Content-Type': types[ext], 'Cache-Control': 'public, max-age=86400' });
+        response.end(image);
+      } catch {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Immagine non trovata');
       }
       return;
     }
