@@ -1,6 +1,8 @@
 const http = require('node:http');
-const { Events, ActivityType } = require('discord.js');
+const { Events, ActivityType, PermissionFlagsBits } = require('discord.js');
 const { getTranscript } = require('./transcript-store');
+const { db, getGuildConfig } = require('../database/database');
+const transcriptAuth = require('./transcript-auth');
 
 const USER_ID = process.env.DISCORD_USER_ID || '';
 const GUILD_ID = process.env.DISCORD_GUILD_ID || '1550243283438018660';
@@ -27,6 +29,42 @@ function makeCustomStatus(presence) {
   return [emoji, state].filter(Boolean).join(' ').trim();
 }
 
+
+/** Il transcript online si apre solo a chi ha aperto il ticket o allo staff del server. */
+async function canViewTranscript(client, transcript, userId) {
+  const ticket = transcript.ticket_id != null
+    ? db.prepare('SELECT opener_id FROM tickets WHERE id = ? AND guild_id = ?').get(transcript.ticket_id, transcript.guild_id)
+    : null;
+  if (ticket?.opener_id === userId) return true;
+
+  const guild = client.guilds.cache.get(transcript.guild_id);
+  if (!guild) return false;
+  try {
+    const member = await guild.members.fetch(userId);
+    if (!member) return false;
+    if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
+    const staffRoleIds = getGuildConfig(transcript.guild_id).tickets?.staffRoleIds || [];
+    return staffRoleIds.some(id => member.roles?.cache?.has(id));
+  } catch {
+    return false;
+  }
+}
+
+function sendPage(response, status, html) {
+  response.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow'
+  });
+  response.end(html);
+}
+
+function sendRedirect(response, location, cookie) {
+  const headers = { Location: location, 'Cache-Control': 'no-store' };
+  if (cookie) headers['Set-Cookie'] = cookie;
+  response.writeHead(302, headers);
+  response.end();
+}
 
 function startProfileApi(client) {
   let latestPresence = null;
@@ -125,7 +163,7 @@ function startProfileApi(client) {
     }
   }
 
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     const origin = request.headers.origin;
     if (origin && allowedOrigins.length && !allowedOrigins.includes(origin)) {
       response.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Vary': 'Origin' });
@@ -148,9 +186,54 @@ function startProfileApi(client) {
       return;
     }
 
-    const pathname = new URL(request.url, 'http://localhost').pathname;
+    const url = new URL(request.url, 'http://localhost');
+    const pathname = url.pathname;
 
-    // Transcript dei ticket: pagina HTML pubblica ma con token casuale.
+    // Login con Discord per i transcript.
+    if (pathname.startsWith('/auth/discord/') || pathname === '/auth/logout') {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Metodo non consentito');
+        return;
+      }
+      if (!transcriptAuth.isConfigured()) {
+        sendPage(response, 503, transcriptAuth.messagePage('Accesso non configurato', 'Manca DISCORD_CLIENT_SECRET sul server del bot.'));
+        return;
+      }
+      if (pathname === '/auth/logout') {
+        const token = encodeURIComponent(url.searchParams.get('token') || '');
+        sendRedirect(response, `/transcripts/${token}`, transcriptAuth.clearCookie());
+        return;
+      }
+      if (pathname === '/auth/discord/login') {
+        const token = url.searchParams.get('token') || '';
+        if (!getTranscript(token)) {
+          sendPage(response, 404, transcriptAuth.messagePage('Transcript non trovato', 'Questo transcript non esiste o è stato rimosso.'));
+          return;
+        }
+        sendRedirect(response, transcriptAuth.loginUrl(token));
+        return;
+      }
+
+      // /auth/discord/callback?code=...&state=...
+      const token = transcriptAuth.readState(url.searchParams.get('state'));
+      const code = url.searchParams.get('code');
+      if (!token || !code) {
+        sendPage(response, 400, transcriptAuth.messagePage('Login non valido', 'La richiesta di accesso è scaduta. Torna al transcript e riprova.'));
+        return;
+      }
+      try {
+        const user = await transcriptAuth.loginWithCode(code);
+        console.log(`Transcript: accesso con Discord di ${user.username} (${user.id})`);
+        sendRedirect(response, `/transcripts/${token}`, transcriptAuth.sessionCookie(user.id));
+      } catch (error) {
+        console.error('Login Discord per il transcript fallito:', error.message);
+        sendPage(response, 502, transcriptAuth.messagePage('Accesso non riuscito', 'Non sono riuscito a completare il login con Discord. Riprova tra poco.'));
+      }
+      return;
+    }
+
+    // Transcript dei ticket: serve il login con Discord e il permesso sul ticket.
     const transcriptMatch = pathname.match(/^\/transcripts\/([a-f0-9]{32})$/);
     if (transcriptMatch) {
       if (request.method !== 'GET') {
@@ -158,10 +241,23 @@ function startProfileApi(client) {
         response.end('Metodo non consentito');
         return;
       }
-      const transcript = getTranscript(transcriptMatch[1]);
+      const token = transcriptMatch[1];
+      const transcript = getTranscript(token);
       if (!transcript) {
-        response.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        response.end('<!doctype html><meta charset="utf-8"><title>Transcript non trovato</title><p>Questo transcript non esiste o è stato rimosso.</p>');
+        sendPage(response, 404, transcriptAuth.messagePage('Transcript non trovato', 'Questo transcript non esiste o è stato rimosso.'));
+        return;
+      }
+      if (!transcriptAuth.isConfigured()) {
+        sendPage(response, 503, transcriptAuth.messagePage('Accesso non configurato', 'Manca DISCORD_CLIENT_SECRET sul server del bot.'));
+        return;
+      }
+      const viewerId = transcriptAuth.readSession(request);
+      if (!viewerId) {
+        sendPage(response, 200, transcriptAuth.loginPage(token));
+        return;
+      }
+      if (!(await canViewTranscript(client, transcript, viewerId))) {
+        sendPage(response, 403, transcriptAuth.forbiddenPage(token));
         return;
       }
       response.writeHead(200, {

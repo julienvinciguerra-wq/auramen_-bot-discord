@@ -1,6 +1,7 @@
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
-  ChannelType, PermissionFlagsBits, AttachmentBuilder
+  ChannelType, PermissionFlagsBits, AttachmentBuilder,
+  ModalBuilder, TextInputBuilder, TextInputStyle
 } = require('discord.js');
 const { db, getGuildConfig, setGuildConfig } = require('../database/database');
 const { buildTicketTranscript } = require('./transcripts');
@@ -214,6 +215,22 @@ function ticketButtons() {
   );
 }
 
+/** Finestra per scrivere il motivo della chiusura (facoltativo). */
+function buildCloseModal() {
+  return new ModalBuilder()
+    .setCustomId('auramen:ticket:close_modal')
+    .setTitle('Chiudi ticket')
+    .addComponents(new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('motivo')
+        .setLabel('Motivo della chiusura')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(400)
+        .setPlaceholder('Esempio: problema risolto')
+    ));
+}
+
 function closedButtons() {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('auramen:ticket:reopen').setLabel('Riapri ticket').setStyle(ButtonStyle.Success),
@@ -355,8 +372,39 @@ async function setMembersCanWrite(channel, botId, canWrite) {
   }
 }
 
-async function closeTicket(interaction, channel) {
+/** Manda il link del transcript in DM a chi ha aperto il ticket (l'accesso richiede il login). */
+async function handleModal(interaction) {
+  if (interaction.customId !== 'auramen:ticket:close_modal') return false;
+  if (!interaction.inGuild()) {
+    await interaction.reply({ content: 'I ticket funzionano solo dentro un server.', ephemeral: true });
+    return true;
+  }
+  const reason = interaction.fields.getTextInputValue('motivo');
+  await closeTicket(interaction, interaction.channel, reason);
+  return true;
+}
+
+async function sendTranscriptDm(interaction, ticket, onlineUrl) {
+  try {
+    const users = interaction.client?.users;
+    if (!users || typeof users.fetch !== 'function') return;
+    const opener = await users.fetch(ticket.opener_id).catch(() => null);
+    if (!opener || typeof opener.send !== 'function') return;
+    await opener.send({
+      content: [
+        `Ciao! Il tuo ticket **#${ticket.id}** è stato chiuso.`,
+        `Puoi leggere il transcript qui: ${onlineUrl}`,
+        'Per aprirlo devi accedere con il tuo account Discord: la pagina ti chiede di collegarti con il bot.'
+      ].join('\n')
+    });
+  } catch (error) {
+    console.error('Invio del transcript in DM fallito:', error.message);
+  }
+}
+
+async function closeTicket(interaction, channel, reason = '') {
   const settings = getTicketSettings(interaction.guildId);
+  const closeReason = String(reason || '').trim().slice(0, 400);
   const ticket = db.prepare("SELECT * FROM tickets WHERE guild_id = ? AND channel_id = ? AND status = 'open'")
     .get(interaction.guildId, channel.id);
   if (!ticket) return interaction.reply({ content: 'Questo canale non risulta un ticket aperto.', ephemeral: true });
@@ -373,7 +421,8 @@ async function closeTicket(interaction, channel) {
     return interaction.editReply({ content: 'Canale transcript non disponibile: il ticket è rimasto aperto per non perdere la conversazione.' });
   }
 
-  const transcript = await buildTranscript(channel, ticket);
+  // closed_by e il motivo non sono ancora nel record letto: vanno passati al generatore.
+  const transcript = await buildTranscript(channel, { ...ticket, closed_by: interaction.user.id, reason: closeReason });
   const mode = settings.transcriptMode;
   const fileName = `ticket-${ticket.id}-transcript.html`;
   let onlineUrl = null;
@@ -409,9 +458,10 @@ async function closeTicket(interaction, channel) {
     return interaction.editReply({ content: 'Non sono riuscito a inviare il transcript: il ticket è rimasto aperto per non perdere la conversazione.' });
   }
 
-  db.prepare("UPDATE tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP, closed_by = ? WHERE id = ?")
-    .run(interaction.user.id, ticket.id);
+  db.prepare("UPDATE tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP, closed_by = ?, close_reason = ? WHERE id = ?")
+    .run(interaction.user.id, closeReason || null, ticket.id);
   await setMembersCanWrite(channel, interaction.client.user.id, false);
+  if (onlineUrl) await sendTranscriptDm(interaction, ticket, onlineUrl);
 
   await channel.send({
     embeds: [new EmbedBuilder().setColor(DANGER_COLOR).setTitle('🔒 Ticket chiuso')
@@ -424,9 +474,13 @@ async function closeTicket(interaction, channel) {
   const durationMinutes = ticket.created_at
     ? Math.max(1, Math.round((Date.now() - Date.parse(`${ticket.created_at}Z`)) / 60000))
     : null;
+  const details = [
+    durationMinutes ? `Durata: ${durationMinutes} minuti` : null,
+    closeReason ? `Motivo: ${closeReason}` : null
+  ].filter(Boolean).join(' • ') || null;
   await logTicket(interaction.guild, settings, {
     ticket: { ...ticket, status: 'closed' }, action: 'close', title: 'Ticket chiuso', actorId: interaction.user.id,
-    details: durationMinutes ? `Durata: ${durationMinutes} minuti` : null, color: DANGER_COLOR
+    details, color: DANGER_COLOR
   });
   await interaction.editReply({
     content: onlineUrl
@@ -450,7 +504,7 @@ async function reopenTicket(interaction) {
     return interaction.editReply({ content: 'L’utente ha già un altro ticket aperto: chiudilo prima di riaprire questo.' });
   }
 
-  db.prepare("UPDATE tickets SET status = 'open', closed_at = NULL, closed_by = NULL, reopened_at = CURRENT_TIMESTAMP WHERE id = ?").run(ticket.id);
+  db.prepare("UPDATE tickets SET status = 'open', closed_at = NULL, closed_by = NULL, close_reason = NULL, reopened_at = CURRENT_TIMESTAMP WHERE id = ?").run(ticket.id);
   await setMembersCanWrite(interaction.channel, interaction.client.user.id, true);
   await interaction.channel.send({
     content: `<@${ticket.opener_id}>`,
@@ -524,7 +578,11 @@ async function handleButton(interaction) {
   const action = interaction.customId.split(':')[2];
   if (action === 'open') await openTicket(interaction);
   else if (action === 'claim') await claimTicket(interaction);
-  else if (action === 'close') await closeTicket(interaction, interaction.channel);
+  else if (action === 'close') {
+    // Il motivo si scrive in un modal; chi non lo supporta chiude subito.
+    if (typeof interaction.showModal === 'function') await interaction.showModal(buildCloseModal());
+    else await closeTicket(interaction, interaction.channel);
+  }
   else if (action === 'reopen') await reopenTicket(interaction);
   else if (action === 'delete') await askDeleteConfirmation(interaction);
   else if (action === 'delete_confirm') await confirmDelete(interaction);
@@ -533,7 +591,7 @@ async function handleButton(interaction) {
 }
 
 module.exports = {
-  publishPanel, buildPanelMessage, handleButton, closeTicket, buildTranscript,
+  publishPanel, buildPanelMessage, handleButton, handleModal, closeTicket, buildTranscript,
   getTicketSettings, updateTicketConfig, isStaff, logTicket, getTicketByChannel,
   DEFAULT_PANEL, DEFAULT_WELCOME, BRAND_COLOR, reply
 };

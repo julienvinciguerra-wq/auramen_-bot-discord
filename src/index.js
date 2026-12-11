@@ -16,7 +16,7 @@ if (!process.env.DISCORD_TOKEN) {
 }
 
 const { registerLogs } = require('./events/register-logs');
-const { handleButton } = require('./systems/tickets');
+const { handleButton, handleModal } = require('./systems/tickets');
 const { handleTicketMessage } = require('./systems/ticket-assistant');
 const { startProfileApi } = require('./systems/profile-api');
 const { startCounters } = require('./systems/counters');
@@ -75,6 +75,19 @@ client.on(Events.InteractionCreate, async interaction => {
       return;
     }
     if (!interaction.isButton()) return;
+  }
+
+  if (interaction.isModalSubmit()) {
+    if (interaction.customId === 'auramen:ticket:close_modal') {
+      try { await handleModal(interaction); }
+      catch (error) {
+        console.error('Errore chiusura ticket:', error);
+        const payload = { content: 'Operazione ticket non riuscita.', ephemeral: true };
+        if (interaction.deferred || interaction.replied) await interaction.followUp(payload).catch(() => {});
+        else await interaction.reply(payload).catch(() => {});
+      }
+    }
+    return;
   }
 
   if (interaction.isButton()) {

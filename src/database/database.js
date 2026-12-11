@@ -42,12 +42,17 @@ db.exec(`
 // --- Migrazioni additive (non modificano né eliminano dati esistenti) ---
 function ensureColumn(table, column, definition) {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all();
-  if (!columns.some(col => col.name === column)) {
+  if (columns.some(col => col.name === column)) return;
+  try {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (error) {
+    // Due processi avviati insieme possono aggiungere la stessa colonna: va bene.
+    if (!/duplicate column name/i.test(error.message)) throw error;
   }
 }
 ensureColumn('tickets', 'closed_by', 'TEXT');
 ensureColumn('tickets', 'reopened_at', 'TEXT');
+ensureColumn('tickets', 'close_reason', 'TEXT');
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS transcripts (

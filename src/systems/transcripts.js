@@ -1,4 +1,5 @@
-// Generazione dei transcript dei ticket in HTML autonomo (un solo file, apribile nel browser).
+// Generazione dei transcript dei ticket in un unico file HTML.
+// Lo stesso file viene allegato all'archivio e pubblicato online.
 
 const MAX_MESSAGES = 1000;
 
@@ -13,6 +14,15 @@ function formatDate(value) {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return escapeHtml(value);
   return date.toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+}
+
+/** Data e ora come nel transcript: "07/11/2026 15:14:43". */
+function formatTimestamp(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  const day = date.toLocaleDateString('it-IT', { timeZone: 'Europe/Rome' });
+  const time = date.toLocaleTimeString('it-IT', { timeZone: 'Europe/Rome', hour12: false });
+  return `${day} ${time}`;
 }
 
 /** Scarica i messaggi del canale dal più vecchio al più recente (max 1000). */
@@ -30,45 +40,262 @@ async function fetchTranscriptMessages(channel) {
   return messages.slice(0, MAX_MESSAGES);
 }
 
-function authorBadges(message) {
-  const badges = [];
-  if (message.author?.bot) badges.push('BOT');
-  if (message.webhookId || message.author?.bot === undefined && message.webhookId) badges.push('WEBHOOK');
-  if (message.interaction) badges.push('COMANDO');
-  return badges.map(badge => `<span class="badge">${badge}</span>`).join(' ');
+function isImageAttachment(file) {
+  if (String(file?.contentType || '').startsWith('image/')) return true;
+  if (file?.width && file?.height) return true;
+  return /\.(png|jpe?g|gif|webp|avif)$/i.test(String(file?.name || ''));
+}
+
+function renderAttachments(message) {
+  const files = [...(message.attachments?.values?.() || [])];
+  return files.map(file => {
+    const name = escapeHtml(file?.name || 'Allegato');
+    const url = escapeHtml(file?.url || '');
+    if (!url) return `<div class="chatlog__attachment">📎 ${name}</div>`;
+    if (isImageAttachment(file)) {
+      return `<div class="chatlog__attachment"><img class="chatlog__attachment-thumbnail" src="${url}" alt="${name}" loading="lazy"></div>`;
+    }
+    return `<div class="chatlog__attachment">📎 <a href="${url}" target="_blank" rel="noopener noreferrer">${name}</a></div>`;
+  }).join('');
+}
+
+function renderEmbeds(message) {
+  return (message.embeds || []).map(embed => {
+    const data = embed?.data || embed || {};
+    const color = Number(data.color) > 0 ? `#${Number(data.color).toString(16).padStart(6, '0')}` : '#5f00b8';
+    const title = data.title ? `<div class="chatlog__embed-title">${escapeHtml(data.title)}</div>` : '';
+    const description = data.description ? `<div class="chatlog__embed-description">${escapeHtml(data.description).replace(/\n/g, '<br>')}</div>` : '';
+    const fields = (Array.isArray(data.fields) ? data.fields : []).map(field =>
+      `<div class="chatlog__embed-field"><div class="chatlog__embed-field-name">${escapeHtml(field?.name || '')}</div><div class="chatlog__embed-field-value">${escapeHtml(field?.value || '').replace(/\n/g, '<br>')}</div></div>`
+    ).join('');
+    const image = data.image?.url
+      ? `<img class="chatlog__attachment-thumbnail" src="${escapeHtml(data.image.url)}" alt="" loading="lazy">`
+      : '';
+    const footer = data.footer?.text ? `<div class="chatlog__embed-footer">${escapeHtml(data.footer.text)}</div>` : '';
+    if (!title && !description && !fields && !image && !footer) return '';
+    return `<div class="chatlog__embed" style="--embed-color: ${color};">${title}${description}${fields ? `<div class="chatlog__embed-fields">${fields}</div>` : ''}${image}${footer}</div>`;
+  }).join('');
+}
+
+function renderBadge(message) {
+  if (message.webhookId) return '<span class="badge">WEBHOOK</span>';
+  if (message.author?.bot) return '<span class="badge">BOT</span>';
+  return '';
 }
 
 function renderMessage(message) {
-  const author = escapeHtml(message.author?.tag || message.author?.username || 'Utente sconosciuto');
-  const avatar = escapeHtml(message.author?.displayAvatarURL?.({ extension: 'png', size: 64 }) || '');
-  const content = escapeHtml(message.cleanContent || (message.attachments?.size ? '[Allegato]' : '[Messaggio senza testo]'))
-    .replace(/\n/g, '<br>');
-
-  const attachments = [...(message.attachments?.values?.() || [])].map(file =>
-    `<p class="attachment">📎 <a href="${escapeHtml(file.url)}" rel="noopener noreferrer">${escapeHtml(file.name || 'Allegato')}</a></p>`
-  ).join('');
-
-  const embeds = (message.embeds || []).length
-    ? `<p class="embed">[embed: ${escapeHtml(message.embeds.map(e => e.title || e.description || e.url || 'senza titolo').join(' • '))}]</p>`
+  const author = message.author?.displayName || message.author?.globalName || message.author?.username
+    || message.author?.tag || 'Utente sconosciuto';
+  const avatarUrl = message.author?.displayAvatarURL?.({ extension: 'png', size: 1024 }) || '';
+  const avatar = avatarUrl
+    ? `<img class="chatlog__avatar" src="${escapeHtml(avatarUrl)}" alt="Avatar" loading="lazy">`
     : '';
+  const raw = typeof message.content === 'string' && message.content.length
+    ? message.content
+    : String(message.cleanContent || '');
+  const content = escapeHtml(raw).replace(/\n/g, '<br>');
 
-  return `<article class="message">${avatar ? `<img src="${avatar}" alt="">` : '<div class="avatar-placeholder"></div>'}<div class="message-body"><div class="meta"><strong>${author}</strong>${authorBadges(message)}<time>${formatDate(message.createdTimestamp)}</time></div><div>${content}</div>${attachments}${embeds}</div></article>`;
+  return `<div class="chatlog__message-group"><div class="chatlog__message"><div class="chatlog__message-aside">${avatar}</div><div class="chatlog__message-primary"><div class="chatlog__header"><span class="chatlog__author-name">${escapeHtml(author)}</span>${renderBadge(message)}<span class="chatlog__timestamp">${escapeHtml(formatTimestamp(message.createdTimestamp))}</span></div><div class="chatlog__content">${content}</div>${renderAttachments(message)}${renderEmbeds(message)}</div></div></div>`;
 }
+
+/** Nome leggibile del membro; se il fetch fallisce si usa "utente <id>". */
+async function resolveMemberName(guild, userId) {
+  if (!userId) return null;
+  try {
+    const member = await guild?.members?.fetch?.(userId);
+    if (!member) return null;
+    const name = member.displayName || member.user?.globalName || member.user?.username || member.user?.tag;
+    return name ? String(name) : null;
+  } catch {
+    return null;
+  }
+}
+
+const STYLE = `
+      body {
+        background-color: #36393f;
+        font-family: 'gg sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+        font-size: 16px;
+        color: #fff;
+        margin: 0;
+        padding: 20px;
+      }
+      .panel {
+        background-color: #2f3136;
+        padding: 15px 20px;
+        border-radius: 8px;
+        margin-bottom: 20px;
+        border-left: 5px solid #5f00b8;
+        box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+      }
+      .panel h1 {
+        margin: 0 0 10px 0;
+        font-size: 22px;
+        color: #ffffff;
+      }
+      .panel p {
+        margin: 4px 0;
+        color: #b9bbbe;
+        font-size: 14px;
+      }
+      .chatlog__message-group {
+        display: flex;
+        margin-bottom: 12px;
+        padding: 8px 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      }
+      .chatlog__message {
+        display: flex;
+        width: 100%;
+      }
+      .chatlog__message-aside {
+        width: 50px;
+        flex-shrink: 0;
+      }
+      .chatlog__avatar {
+        width: 40px;
+        height: 40px;
+        border-radius: 50%;
+      }
+      .chatlog__message-primary {
+        flex-grow: 1;
+        min-width: 0;
+      }
+      .chatlog__header {
+        margin-bottom: 4px;
+      }
+      .chatlog__author-name {
+        font-weight: 600;
+        color: #ffffff;
+        margin-right: 6px;
+      }
+      .badge {
+        background: #5865f2;
+        color: #ffffff;
+        padding: 1px 4px;
+        border-radius: 3px;
+        font-size: 10px;
+        font-weight: 600;
+        margin-right: 6px;
+      }
+      .chatlog__timestamp {
+        color: #72767d;
+        font-size: 12px;
+      }
+      .chatlog__content {
+        color: #dcddde;
+        line-height: 1.4;
+        word-break: break-word;
+      }
+      .chatlog__attachment {
+        margin-top: 8px;
+      }
+      .chatlog__attachment-thumbnail {
+        max-width: 400px;
+        max-height: 300px;
+        border-radius: 5px;
+      }
+      .chatlog__attachment a {
+        color: #00a8fc;
+        text-decoration: none;
+      }
+      .chatlog__embed {
+        background-color: #2f3136;
+        border-left: 4px solid var(--embed-color);
+        padding: 10px 15px;
+        border-radius: 4px;
+        margin-top: 8px;
+        max-width: 500px;
+      }
+      .chatlog__embed-title {
+        font-weight: 600;
+        color: #fff;
+        margin-bottom: 5px;
+      }
+      .chatlog__embed-description {
+        color: #dcddde;
+        font-size: 14px;
+      }
+      .chatlog__embed-fields {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 20px;
+        margin-top: 8px;
+      }
+      .chatlog__embed-field {
+        min-width: 120px;
+      }
+      .chatlog__embed-field-name {
+        color: #fff;
+        font-weight: 600;
+        font-size: 13px;
+      }
+      .chatlog__embed-field-value {
+        color: #dcddde;
+        font-size: 13px;
+      }
+      .chatlog__embed-footer {
+        color: #b9bbbe;
+        font-size: 12px;
+        margin-top: 8px;
+      }
+      .chatlog__empty {
+        color: #b9bbbe;
+      }
+      @media (max-width: 600px) {
+        body { padding: 12px; }
+        .panel { padding: 12px 14px; }
+        .panel h1 { font-size: 18px; }
+        .chatlog__message-aside { width: 44px; }
+        .chatlog__avatar { width: 36px; height: 36px; }
+        .chatlog__attachment-thumbnail { max-width: 100%; }
+      }
+`;
 
 /**
  * Costruisce il file HTML del transcript di un ticket.
  * `messages` è opzionale: se non viene passato, i messaggi vengono scaricati dal canale.
  */
 async function buildTicketTranscript(channel, ticket, messages) {
-  const list = Array.isArray(messages) ? messages : await fetchTranscriptMessages(channel);
-  const body = list.map(renderMessage).join('\n');
-  const openedAt = ticket?.created_at ? formatDate(`${ticket.created_at}Z`) : '—';
-  const closedAt = ticket?.closed_at ? formatDate(`${ticket.closed_at}Z`) : formatDate(new Date());
-  const closedBy = ticket?.closed_by ? `<@${escapeHtml(ticket.closed_by)}>` : '—';
+  const list = Array.isArray(messages) ? messages.slice(0, MAX_MESSAGES) : await fetchTranscriptMessages(channel);
+  const guild = channel?.guild || null;
+  const serverName = guild?.name || 'Server Discord';
+  const channelName = channel?.name || `ticket-${ticket?.id ?? ''}`;
+  const openerId = String(ticket?.opener_id || '');
+  const closerId = String(ticket?.closed_by || '');
+  const openerName = (await resolveMemberName(guild, openerId)) || `utente ${openerId || 'sconosciuto'}`;
+  const closerName = closerId ? ((await resolveMemberName(guild, closerId)) || `utente ${closerId}`) : '—';
+  const openerRef = /^\d{15,25}$/.test(openerId) ? `<@${openerId}>` : '';
+  const reason = String(ticket?.reason || ticket?.close_reason || '').trim() || 'Nessun motivo indicato';
+  const archivedAt = escapeHtml(formatTimestamp(new Date()));
 
-  const html = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Transcript ticket #${escapeHtml(ticket?.id ?? '?')}</title><style>
-  *{box-sizing:border-box}body{margin:0;background:#313338;color:#dbdee1;font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}.wrap{max-width:1000px;margin:32px auto;padding:24px}.header{background:#232428;border:1px solid #45464d;border-radius:12px;padding:22px;margin-bottom:18px}.header h1{margin:0 0 8px;color:#fff}.meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:6px 18px;margin-top:10px}.muted,time{color:#aeb1b8;font-size:12px}.message{display:flex;gap:14px;padding:14px 12px;border-bottom:1px solid #3f4147}.message img,.avatar-placeholder{width:40px;height:40px;border-radius:50%;background:#45464d;flex:0 0 40px}.message-body{min-width:0;overflow-wrap:anywhere}.meta{display:flex;gap:10px;align-items:baseline;margin-bottom:4px;flex-wrap:wrap}.meta strong{color:#fff}.badge{background:#5865f2;color:#fff;border-radius:4px;padding:1px 5px;font-size:10px;letter-spacing:.04em}.message a{color:#00a8fc}.attachment{margin:6px 0 0}.embed{color:#aeb1b8;font-size:13px;margin:6px 0 0}.empty{color:#aeb1b8;padding:18px 12px}.footer{color:#949ba4;text-align:center;padding:24px;font-size:12px}@media(max-width:600px){.wrap{padding:12px;margin:8px auto}.header{padding:16px}}
-  </style></head><body><main class="wrap"><header class="header"><h1>Transcript ticket #${escapeHtml(ticket?.id ?? '?')}</h1><div class="muted">Server: ${escapeHtml(channel?.guild?.name || '—')} • Canale: #${escapeHtml(channel?.name || '—')}</div><div class="meta-grid"><span class="muted">Aperto da: <@${escapeHtml(ticket?.opener_id || '?')}></span><span class="muted">Aperto il: ${openedAt}</span><span class="muted">Chiuso il: ${closedAt}</span><span class="muted">Chiuso da: ${closedBy}</span><span class="muted">Messaggi: ${list.length}</span></div></header>${body || '<p class="empty">Nessun messaggio nel ticket.</p>'}<footer class="footer">Generato da auramen bot • ${formatDate(new Date())}</footer></main></body></html>`;
+  const body = list.length
+    ? list.map(renderMessage).join('\n')
+    : '<p class="chatlog__empty">Nessun messaggio nel ticket.</p>';
+
+  const html = `<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8">
+    <title>Transcript ticket #${escapeHtml(ticket?.id ?? '?')}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${STYLE}    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <h1>🎫 Transcript ticket #${escapeHtml(ticket?.id ?? '?')} — #${escapeHtml(channelName)}</h1>
+      <p><strong>Aperto da:</strong> <span${openerRef ? ` data-mention="${openerRef}"` : ''}>${escapeHtml(openerName)}</span></p>
+      <p><strong>Chiuso da:</strong> ${escapeHtml(closerName)}</p>
+      <p><strong>Motivo Chiusura:</strong> ${escapeHtml(reason)}</p>
+      <p><strong>Data Archiviazione:</strong> ${archivedAt}</p>
+      <p><strong>Server:</strong> ${escapeHtml(serverName)}</p>
+      <p>Messaggi: ${list.length}</p>
+    </div>
+    <div class="chatlog">
+${body}
+    </div>
+  </body>
+</html>`;
 
   return Buffer.from(html, 'utf8');
 }
