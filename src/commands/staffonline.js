@@ -22,6 +22,7 @@ function buildData() {
       }
       return sub;
     })
+    .addSubcommand(sub => sub.setName('crearuoli').setDescription('Crea i ruoli Manager, Admin, Mod e Trainee se mancano.'))
     .addSubcommand(sub => sub.setName('aggiorna').setDescription('Aggiorna subito il pannello.'))
     .addSubcommand(sub => sub.setName('disattiva').setDescription('Smetti di aggiornare il pannello.'));
   return data;
@@ -39,6 +40,38 @@ module.exports = {
     }
 
     const sub = interaction.options.getSubcommand();
+    if (sub === 'crearuoli') {
+      await interaction.deferReply({ ephemeral: true });
+      const preset = [
+        { name: 'Manager', color: 0xED4245 },
+        { name: 'Admin', color: 0x9B59B6 },
+        { name: 'Mod', color: 0xA855F7 },
+        { name: 'Trainee', color: 0x5865F2 }
+      ];
+      const created = [];
+      const existing = [];
+      let failed = false;
+
+      for (const role of preset) {
+        const found = interaction.guild.roles.cache.find(item => item.name.toLowerCase() === role.name.toLowerCase());
+        if (found) { existing.push(found.name); continue; }
+        const newRole = await interaction.guild.roles.create({
+          name: role.name,
+          color: role.color,
+          reason: 'Ruoli staff per il pannello Staff Online'
+        }).catch(() => { failed = true; return null; });
+        if (newRole) created.push(newRole.name);
+      }
+
+      const lines = [];
+      if (created.length) lines.push(`Creati: ${created.join(', ')}.`);
+      if (existing.length) lines.push(`Già presenti: ${existing.join(', ')}.`);
+      if (!created.length && !existing.length) lines.push('Nessun ruolo creato.');
+      if (failed) lines.push('Alcuni ruoli non sono stati creati: controlla il permesso "Gestisci ruoli" del bot.');
+      lines.push('Ora assegna i ruoli ai membri e lancia `/staffonline setup` con i ruoli che vuoi mostrare.');
+      return interaction.editReply({ content: lines.join('\n') });
+    }
+
     if (sub === 'disattiva') {
       updateStaffOnlineConfig(interaction.guildId, { channelId: null, messageId: null });
       return interaction.reply({ content: 'Pannello staff online disattivato. Il messaggio resta, ma non si aggiorna più.', ephemeral: true });
