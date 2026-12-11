@@ -7,7 +7,9 @@ const {
   Collection,
   GatewayIntentBits,
   Partials,
-  Events
+  Events,
+  REST,
+  Routes
 } = require('discord.js');
 
 if (!process.env.DISCORD_TOKEN) {
@@ -65,8 +67,23 @@ client.on(Events.GuildMemberAdd, member => {
   sendWelcome(member).catch(error => console.error('[Benvenuto] Errore:', error));
 });
 
-client.once(Events.ClientReady, readyClient => {
+client.once(Events.ClientReady, async readyClient => {
   console.log(`auramen bot online come ${readyClient.user.tag}`);
+
+  // Sincronizza i comandi slash a ogni avvio: un deploy non lascia comandi mancanti
+  // senza dover lanciare npm run deploy.
+  const guildId = String(process.env.GUILD_ID || process.env.DISCORD_GUILD_ID || '').trim();
+  try {
+    const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+    const body = [...client.commands.values()].map(command => command.data.toJSON());
+    const route = guildId
+      ? Routes.applicationGuildCommands(readyClient.user.id, guildId)
+      : Routes.applicationCommands(readyClient.user.id);
+    await rest.put(route, { body });
+    console.log(`Comandi sincronizzati ${guildId ? `nel server ${guildId}` : 'globalmente'} (${body.length}).`);
+  } catch (error) {
+    console.error('Sincronizzazione comandi fallita:', error.message);
+  }
 });
 
 client.on(Events.InteractionCreate, async interaction => {
